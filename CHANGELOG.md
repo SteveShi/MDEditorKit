@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 2.4.2
+
+### Fixed
+- Switched XCFramework release CI runner to `macos-26-intel` (with selectable dispatch options and concurrency control) to avoid hosted `macos-26` arm64 runner queue timeouts and publish prebuilt XCFramework assets cleanly.
+
+---
+
+### 修复
+- 将 XCFramework 发版 CI 的 macOS 构建节点切换至 `macos-26-intel`（并支持手动选择 runner 与并发控制），避免 `macos-26` arm64 托管节点排队超时，确保预编译 XCFramework 资产稳定产出。
+
 ## 2.4.1
 
 ### Improved & Fixed

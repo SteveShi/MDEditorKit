@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 2.4.1
+
+### Improved & Fixed
+- **O(1) Zero-Copy Markdown Reconstruction**: Replaced full multi-attribute `enumerateAttributes` slicing in `reconstructMarkdown(from:)` with single-key `enumerateAttribute(markdownSourceKey)` scanning, returning `textStorage.string` directly with zero allocations for documents without attachments and minimizing allocations when images or math attachments are present.
+- **Localized Incremental Highlighting**: Captured `editedRange` / `rangeForUserTextChange` before `super.didChangeText()` and fixed zero-length backspace deletions so regular typing stays localized to edited lines instead of falling back to full-document re-highlighting.
+- **Zero-Allocation Fence & Math Block Caching**: Added O(1) fast-path short-circuiting and UTF-16 code-unit scanning in `MarkdownHighlighter.refreshBlockCaches`, eliminated redundant post-highlight rescans when no attachments are replaced, and automatically expanded highlight coverage only when fenced code or math block pairing/closure changes.
+
+---
+
+### 优化与修复
+- **O(1) 零拷贝 Markdown 源码重构**：将 `reconstructMarkdown(from:)` 由全属性 `enumerateAttributes` 切分拼接改为单键 `enumerateAttribute(markdownSourceKey)` 扫描；无图片/公式附件的纯文本文档直接零拷贝返回 `textStorage.string`，含附件文档仅按附件边界切片并预分配容量。
+- **真正局部化的增量高亮**：在 `super.didChangeText()` 前捕获 `editedRange` / `rangeForUserTextChange` 并修复退格删除（`length == 0`）跳过高亮的问题，避免普通输入退化为整篇文档重高亮。
+- **零分配围栏与数学块缓存**：为 `MarkdownHighlighter.refreshBlockCaches` 增加无围栏快速短路与 UTF-16 零 `String` 分配扫描，移除未发生附件替换时的重复二次扫描；仅当围栏代码块或块级数学公式的配对/闭合状态变化时向下扩展刷新范围。
+
 ## 2.4.0
 
 ### Added & Improved

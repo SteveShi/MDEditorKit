@@ -53,20 +53,41 @@ public struct MDEditorView: NSViewRepresentable {
         }
 
         /// 从富文本中还原 Markdown 源码，处理被替换为图片或 LaTeX 数学公式的附件。
+        /// 对无附件的纯文本文档走 O(1) 零拷贝路径；含附件时仅按附件边界切片合并。
         func reconstructMarkdown(from textStorage: NSTextStorage?) -> String {
             guard let textStorage = textStorage else { return "" }
-            var result = ""
+            let totalLength = textStorage.length
+            guard totalLength > 0 else { return "" }
 
-            textStorage.enumerateAttributes(
-                in: NSRange(location: 0, length: textStorage.length), options: []
-            ) { attrs, range, _ in
-                if let source = attrs[MarkdownTextActor.markdownSourceKey] as? String {
+            let fullRange = NSRange(location: 0, length: totalLength)
+            let rawString = textStorage.string
+            let nsString = rawString as NSString
+
+            var fastReturn: String?
+            var result = ""
+            var didStartBuilding = false
+
+            textStorage.enumerateAttribute(
+                MarkdownTextActor.markdownSourceKey,
+                in: fullRange,
+                options: []
+            ) { value, range, _ in
+                if value == nil && range.location == 0 && range.length == totalLength {
+                    fastReturn = rawString
+                    return
+                }
+                if !didStartBuilding {
+                    result.reserveCapacity(totalLength)
+                    didStartBuilding = true
+                }
+                if let source = value as? String {
                     result += source
                 } else {
-                    result += (textStorage.string as NSString).substring(with: range)
+                    result += nsString.substring(with: range)
                 }
             }
-            return result
+
+            return fastReturn ?? result
         }
 
         public func textViewDidChangeSelection(_ notification: Notification) {
@@ -621,14 +642,25 @@ class MarkdownTextView: NSTextView {
     // MARK: - Text Change & Highlighting
 
     override func didChangeText() {
+        let preEditedRange = textStorage?.editedRange ?? NSRange(location: NSNotFound, length: 0)
+        let preUserRange = rangeForUserTextChange
         super.didChangeText()
+
         if !hasMarkedText() && !isHighlighting {
-            let range = textStorage?.editedRange ?? rangeForUserTextChange
-            if range.location != NSNotFound {
-                highlightMarkdown(in: range)
+            let postEditedRange = textStorage?.editedRange ?? NSRange(location: NSNotFound, length: 0)
+            let targetRange: NSRange
+            if preEditedRange.location != NSNotFound {
+                targetRange = preEditedRange
+            } else if postEditedRange.location != NSNotFound {
+                targetRange = postEditedRange
+            } else if preUserRange.location != NSNotFound {
+                targetRange = preUserRange
+            } else if rangeForUserTextChange.location != NSNotFound {
+                targetRange = rangeForUserTextChange
             } else {
-                highlightMarkdown()
+                targetRange = selectedRange()
             }
+            highlightMarkdown(in: targetRange)
         }
     }
 
@@ -644,18 +676,33 @@ class MarkdownTextView: NSTextView {
         defer { isHighlighting = false }
 
         let text = textStorage.string as NSString
-        let safeRange = NSIntersectionRange(range, NSRange(location: 0, length: text.length))
-        guard safeRange.length > 0 || text.length == 0 else { return }
+        let lineRange: NSRange
+        if text.length == 0 {
+            lineRange = NSRange(location: 0, length: 0)
+        } else {
+            let clampedLocation = min(max(0, range.location), text.length)
+            let clampedLength = min(max(0, range.length), text.length - clampedLocation)
+            let probeRange: NSRange
+            if clampedLength == 0 && clampedLocation == text.length {
+                probeRange = NSRange(location: max(0, text.length - 1), length: 0)
+            } else {
+                probeRange = NSRange(location: clampedLocation, length: clampedLength)
+            }
+            lineRange = text.lineRange(for: probeRange)
+        }
 
-        let lineRange = text.length > 0 ? text.lineRange(for: safeRange) : NSRange(location: 0, length: 0)
-        highlighter.highlight(textStorage, in: lineRange, activeSelection: selectedRange())
-
-        let updatedLineRange = NSIntersectionRange(
-            lineRange, NSRange(location: 0, length: textStorage.length)
+        let highlightedRange = highlighter.highlight(
+            textStorage,
+            in: lineRange,
+            activeSelection: selectedRange()
         )
-        if let layoutManager = self.layoutManager, updatedLineRange.length > 0 {
-            layoutManager.ensureLayout(forCharacterRange: updatedLineRange)
-            layoutManager.invalidateDisplay(forCharacterRange: updatedLineRange)
+
+        let updatedRange = NSIntersectionRange(
+            highlightedRange, NSRange(location: 0, length: textStorage.length)
+        )
+        if let layoutManager = self.layoutManager, updatedRange.length > 0 {
+            layoutManager.ensureLayout(forCharacterRange: updatedRange)
+            layoutManager.invalidateDisplay(forCharacterRange: updatedRange)
         }
 
         applyFocusMode()

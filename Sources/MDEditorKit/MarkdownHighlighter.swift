@@ -49,6 +49,9 @@ public final class MarkdownHighlighter {
     /// 缓存的块级公式区间（供光标上下文分析零扫描复用）
     public private(set) var mathBlockRanges: [NSRange] = []
 
+    private var hasUnclosedFencedCodeBlock: Bool = false
+    private var hasUnclosedMathBlock: Bool = false
+
     /// 悬挂缩进保留的左侧通道宽度
     private var outdentGutter: CGFloat {
         outdentSyntaxMarkers ? 28.0 : 0.0
@@ -159,24 +162,30 @@ public final class MarkdownHighlighter {
 
     // MARK: - Public Methods
 
-    /// 为给定文本应用 Markdown 高亮。
+    /// 为给定文本应用 Markdown 高亮，并返回实际刷新的字符区间。
     /// - Parameters:
     ///   - textStorage: 目标文本存储。
     ///   - range: 需要刷新的字符区间。
     ///   - activeSelection: 当前光标/选区；当光标正落在某条 LaTeX 公式内部时，保持源码高亮不强行替换为附件。
+    @discardableResult
     public func highlight(
         _ textStorage: NSTextStorage,
         in range: NSRange,
         activeSelection: NSRange? = nil
-    ) {
+    ) -> NSRange {
         let textSnapshot = textStorage.string as NSString
         let fullRange = NSRange(location: 0, length: textSnapshot.length)
 
-        // 先刷新块级围栏缓存（O(N) 轻扫换行与标记行，耗时微秒级）
+        let previousFencedCount = fencedCodeRanges.count
+        let previousMathCount = mathBlockRanges.count
+        let previousUnclosedFenced = hasUnclosedFencedCodeBlock
+        let previousUnclosedMath = hasUnclosedMathBlock
+
+        // 零分配块级围栏扫描（无围栏/数学块时直接 O(1) 短路）
         refreshBlockCaches(in: textSnapshot)
 
         let targetRange = NSIntersectionRange(range, fullRange)
-        guard targetRange.length > 0 else { return }
+        guard targetRange.length > 0 else { return NSRange(location: 0, length: 0) }
 
         // 扩展到完整行范围；如果命中跨行数学块，则扩展覆盖整个数学块
         var lineRange = textSnapshot.lineRange(for: targetRange)
@@ -185,6 +194,18 @@ public final class MarkdownHighlighter {
                 lineRange = NSUnionRange(lineRange, mathRange)
             }
         }
+
+        // 若围栏代码块或跨行数学块的配对/闭合结构发生变化（例如刚输入/删除 ``` 或 $$），
+        // 向下扩展至文档尾以保证后续块状态一致；普通编辑严格保持在目标行内。
+        if lineRange.length < fullRange.length,
+           previousFencedCount != fencedCodeRanges.count
+               || previousMathCount != mathBlockRanges.count
+               || previousUnclosedFenced != hasUnclosedFencedCodeBlock
+               || previousUnclosedMath != hasUnclosedMathBlock
+        {
+            lineRange = NSRange(location: lineRange.location, length: fullRange.length - lineRange.location)
+        }
+
         lineRange = NSIntersectionRange(lineRange, fullRange)
 
         // 若关闭了行内公式渲染，先将范围内已渲染的数学附件还原为原始 LaTeX 源码
@@ -193,7 +214,7 @@ public final class MarkdownHighlighter {
             let updatedSnapshot = textStorage.string as NSString
             let updatedFull = NSRange(location: 0, length: updatedSnapshot.length)
             lineRange = NSIntersectionRange(lineRange, updatedFull)
-            if lineRange.length == 0 { return }
+            if lineRange.length == 0 { return NSRange(location: 0, length: 0) }
         }
 
         let currentSnapshot = textStorage.string as NSString
@@ -341,8 +362,12 @@ public final class MarkdownHighlighter {
 
         textStorage.endEditing()
 
-        // 附件替换可能改变了长度，刷新最终块缓存
-        refreshBlockCaches(in: textStorage.string as NSString)
+        // 仅当破坏性附件替换实际改变了文本长度时才重新刷新块缓存
+        if !replacements.isEmpty && textStorage.length != textSnapshot.length {
+            refreshBlockCaches(in: textStorage.string as NSString)
+        }
+
+        return clampedFinalRange
     }
 
     // MARK: - Public Helper Methods
@@ -389,6 +414,28 @@ public final class MarkdownHighlighter {
     // MARK: - Block Caches (Fenced Code & Multi-Line Math)
 
     private func refreshBlockCaches(in text: NSString) {
+        let totalLength = text.length
+        guard totalLength >= 2 else {
+            fencedCodeRanges = []
+            mathBlockRanges = []
+            hasUnclosedFencedCodeBlock = false
+            hasUnclosedMathBlock = false
+            return
+        }
+
+        // 快速短路：绝大多数普通文档不含围栏代码块或独立 $$ 数学块，零堆分配直接返回
+        let hasAnyFence = text.range(of: "```").location != NSNotFound
+            || text.range(of: "~~~").location != NSNotFound
+        let hasMathFence = text.range(of: "$$").location != NSNotFound
+
+        guard hasAnyFence || hasMathFence else {
+            fencedCodeRanges = []
+            mathBlockRanges = []
+            hasUnclosedFencedCodeBlock = false
+            hasUnclosedMathBlock = false
+            return
+        }
+
         var codeRanges: [NSRange] = []
         var mathRanges: [NSRange] = []
 
@@ -396,35 +443,72 @@ public final class MarkdownHighlighter {
         var mathStart: Int? = nil
         var pos = 0
 
-        while pos < text.length {
-            let lineRange = text.lineRange(for: NSRange(location: pos, length: 0))
-            let line = text.substring(with: lineRange)
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        let backtick: unichar = 0x60 // `
+        let tilde: unichar = 0x7E    // ~
+        let dollar: unichar = 0x24   // $
 
-            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                if let start = codeStart {
-                    codeRanges.append(NSRange(location: start, length: NSMaxRange(lineRange) - start))
-                    codeStart = nil
-                } else if mathStart == nil {
-                    codeStart = lineRange.location
-                }
-            } else if codeStart == nil && trimmed == "$$" {
-                if let start = mathStart {
-                    mathRanges.append(NSRange(location: start, length: NSMaxRange(lineRange) - start))
-                    mathStart = nil
+        while pos < totalLength {
+            let lineRange = text.lineRange(for: NSRange(location: pos, length: 0))
+            let lineEnd = NSMaxRange(lineRange)
+
+            // 跳过行首空白（空格 / Tab），全程零 String 分配
+            var idx = lineRange.location
+            while idx < lineEnd {
+                let ch = text.character(at: idx)
+                if ch == 0x20 || ch == 0x09 {
+                    idx += 1
                 } else {
-                    mathStart = lineRange.location
+                    break
                 }
             }
 
-            pos = NSMaxRange(lineRange)
+            if idx < lineEnd {
+                let first = text.character(at: idx)
+                if hasAnyFence && (first == backtick || first == tilde) && idx + 2 < lineEnd {
+                    if text.character(at: idx + 1) == first && text.character(at: idx + 2) == first {
+                        if let start = codeStart {
+                            codeRanges.append(NSRange(location: start, length: lineEnd - start))
+                            codeStart = nil
+                        } else if mathStart == nil {
+                            codeStart = lineRange.location
+                        }
+                    }
+                } else if hasMathFence && codeStart == nil && first == dollar && idx + 1 < lineEnd
+                    && text.character(at: idx + 1) == dollar
+                {
+                    // 仅当整行除 $$ 外全为空白/换行时视为独立块级公式分隔行
+                    var tail = idx + 2
+                    var isStandalone = true
+                    while tail < lineEnd {
+                        let ch = text.character(at: tail)
+                        if ch != 0x20 && ch != 0x09 && ch != 0x0A && ch != 0x0D {
+                            isStandalone = false
+                            break
+                        }
+                        tail += 1
+                    }
+                    if isStandalone {
+                        if let start = mathStart {
+                            mathRanges.append(NSRange(location: start, length: lineEnd - start))
+                            mathStart = nil
+                        } else {
+                            mathStart = lineRange.location
+                        }
+                    }
+                }
+            }
+
+            pos = lineEnd
         }
 
+        hasUnclosedFencedCodeBlock = (codeStart != nil)
+        hasUnclosedMathBlock = (mathStart != nil)
+
         if let start = codeStart {
-            codeRanges.append(NSRange(location: start, length: text.length - start))
+            codeRanges.append(NSRange(location: start, length: totalLength - start))
         }
         if let start = mathStart {
-            mathRanges.append(NSRange(location: start, length: text.length - start))
+            mathRanges.append(NSRange(location: start, length: totalLength - start))
         }
 
         self.fencedCodeRanges = codeRanges

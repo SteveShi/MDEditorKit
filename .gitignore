@@ -13,3 +13,4 @@ xcuserdata/
 
 # OS
 .DS_Store
+.codegraph/
